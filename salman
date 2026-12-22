@@ -11,19 +11,6 @@ import "android.media.AudioManager"
 import "android.text.TextWatcher"
 import "java.io.File"
 import "java.util.ArrayList"
-import "com.androlua.Http"
-import "com.androlua.LuaDialog"
-import "android.widget.Toast"
-import "android.os.Handler"
-import "android.os.Looper"
-import "java.lang.Thread"
-import "java.lang.Runnable"
-import "java.lang.System"
-import "android.content.Context"
-import "android.media.ToneGenerator"
-import "android.os.Vibrator"
-import "android.os.Build"
-import "android.os.VibrationEffect"
 
 -- ================ Smart Media Pro by Tech Smart VI ================
 -- Developed by Salman Khan
@@ -320,7 +307,7 @@ local playItem
 local function go(d, auto)
   local n = #P.list
   if n == 0 then return end
-  local mode = getInt("repeatidx", 1)
+  local mode = getInt("repeatidx", 1) -- 1 Off, 2 One, 3 All, 4 Shuffle
   local ni
   if mode == 4 and n > 1 then
     if d < 0 and #P.history > 0 then
@@ -468,6 +455,7 @@ local function seekBy(sec)
   updateUI()
 end
 
+-- sleep timer (also works in background)
 local sleepRun = luajava.createProxy("java.lang.Runnable", {
   run = function()
     pcall(function()
@@ -503,7 +491,7 @@ pcall(function()
   })
 end)
 
--- ===================== Media scan (strictly separated) =====================
+-- ===================== Media scan (cached) =====================
 local cache = {}
 
 local function scan(kind)
@@ -527,21 +515,16 @@ local function scan(kind)
       if iName >= 0 then name = c.getString(iName) end
       if (not name) and path then name = tostring(path):match("([^/]+)$") end
       if name and iId >= 0 then
-        local lowerName = tostring(name):lower()
-        local isVideoExt = lowerName:match("%.mp4$") or lowerName:match("%.mkv$") or lowerName:match("%.avi$") or lowerName:match("%.mov$") or lowerName:match("%.webm$") or lowerName:match("%.3gp$")
-        local allow = (kind == "video") and true or (not isVideoExt)
-        if allow then
-          local folder = "Unknown"
-          if path then folder = tostring(path):match("^(.*)/[^/]*$") or "Unknown" end
-          out[#out + 1] = {
-            path = path and tostring(path) or nil,
-            name = tostring(name),
-            size = (iSize >= 0) and c.getLong(iSize) or 0,
-            date = (iDate >= 0) and c.getLong(iDate) or 0,
-            folder = folder,
-            uri = tostring(ContentUris.withAppendedId(base, c.getLong(iId))),
-          }
-        end
+        local folder = "Unknown"
+        if path then folder = tostring(path):match("^(.*)/[^/]*$") or "Unknown" end
+        out[#out + 1] = {
+          path = path and tostring(path) or nil,
+          name = tostring(name),
+          size = (iSize >= 0) and c.getLong(iSize) or 0,
+          date = (iDate >= 0) and c.getLong(iDate) or 0,
+          folder = folder,
+          uri = tostring(ContentUris.withAppendedId(base, c.getLong(iId))),
+        }
       end
     end
   end)
@@ -621,169 +604,6 @@ local function renameDialog(item, onDone)
   d.show()
 end
 
--- ===================== Auto-Update Module (Preserved) =====================
-local CURRENT_VERSION = "2.0"
-local VERSION_URL = "https://raw.githubusercontent.com/sk231983410-beep/swat/main/pakisrab"
-local UPDATE_CODE_URL = "https://raw.githubusercontent.com/sk231983410-beep/swat/main/salman"
-local PLUGIN_PATH = (function()
-  local ok, src = pcall(function() return debug.getinfo(1, "S").source end)
-  return (ok and src) and src:match("^@?(.*)$") or ""
-end)()
-local updateInProgress = false
-local updatePrefs = (service or activity).getSharedPreferences("AutoUpdatePrefs", Context.MODE_PRIVATE)
-
-local function playNotification()
-  pcall(function()
-    local tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100)
-    tone.startTone(ToneGenerator.TONE_PROP_ACK, 100)
-    local vibrator = (service or activity).getSystemService(Context.VIBRATOR_SERVICE)
-    if vibrator then
-      if Build.VERSION.SDK_INT >= 26 then
-        vibrator.vibrate(VibrationEffect.createOneShot(200, VibrationEffect.DEFAULT_AMPLITUDE))
-      else
-        vibrator.vibrate(200)
-      end
-    end
-  end)
-end
-
-local function trim(s)
-  if s == nil then return "" end
-  return tostring(s):gsub("^%s*(.-)%s*$", "%1")
-end
-
-local function showUpdateErrorDialog(title, message)
-  Handler(Looper.getMainLooper()).post(Runnable({
-    run = function()
-      pcall(function()
-        local errorDialog = LuaDialog(service or activity)
-        errorDialog.setTitle(title)
-        errorDialog.setMessage(message)
-        errorDialog.setButton("OK", function() errorDialog.dismiss() end)
-        errorDialog.show()
-      end)
-    end
-  }))
-end
-
-local function checkAndShowNewFeatures()
-  local lastShown = updatePrefs.getString("lastShownVersion", "")
-  if lastShown ~= CURRENT_VERSION then
-    Handler(Looper.getMainLooper()).post(Runnable{
-      run = function()
-        pcall(function()
-          playNotification()
-          local featuresDialog = LuaDialog(service or activity)
-          featuresDialog.setTitle("New Update Details")
-          featuresDialog.setMessage("Assalam Alaikum friends this is new update and version 1. 0 please update it and.")
-          featuresDialog.setButton("OK", function() featuresDialog.dismiss() end)
-          featuresDialog.show()
-          updatePrefs.edit().putString("lastShownVersion", CURRENT_VERSION).apply()
-        end)
-      end
-    })
-  end
-end
-
-local function performUpdate(mainCode, onlineVersion)
-  if not mainCode or trim(mainCode) == "" then
-    showUpdateErrorDialog("Update Failed", "Main plugin code is empty.")
-    return
-  end
-  updateInProgress = true
-
-  local function updateProcess()
-    local targetPath = PLUGIN_PATH
-    if not targetPath or targetPath == "" then
-      updateInProgress = false
-      showUpdateErrorDialog("Update Failed", "Plugin file path not found.")
-      return
-    end
-    local success = false
-    local tempPath = targetPath .. ".temp_update"
-    local f = io.open(tempPath, "w")
-    if f then
-      f:write(mainCode)
-      f:close()
-      pcall(function() os.remove(targetPath) end)
-      if pcall(function() os.rename(tempPath, targetPath) end) then
-        success = true
-      else
-        pcall(function() os.remove(tempPath) end)
-      end
-    end
-
-    if success then
-      updateInProgress = false
-      Handler(Looper.getMainLooper()).post(Runnable({
-        run = function()
-          pcall(function()
-            playNotification()
-            local successDialog = LuaDialog(service or activity)
-            successDialog.setTitle("Update Successful")
-            successDialog.setMessage("Successfully updated to the latest version.\n\nClick OK to restart and apply the update.")
-            successDialog.setButton("OK", function()
-              successDialog.dismiss()
-              SMP_STOP()
-              pcall(function() dlg.dismiss() end)
-            end)
-            successDialog.show()
-          end)
-        end
-      }))
-    else
-      updateInProgress = false
-      showUpdateErrorDialog("Update Failed", "Update failed. Please try again.")
-    end
-  end
-
-  Thread(Runnable{ run = updateProcess }).start()
-end
-
-local function checkUpdate(manual)
-  if updateInProgress then return end
-  if manual then toast("Checking update...") end
-  local timestamp = tostring(System.currentTimeMillis())
-  pcall(function()
-    Http.get(VERSION_URL .. "?t=" .. timestamp, function(code, response)
-      if code == 200 and response then
-        local onlineVersion = trim(response)
-        if onlineVersion ~= CURRENT_VERSION then
-          Http.get(UPDATE_CODE_URL .. "?t=" .. timestamp, function(code2, mainCode)
-            if code2 == 200 and mainCode and trim(mainCode) ~= "" then
-              Handler(Looper.getMainLooper()).post(Runnable({
-                run = function()
-                  pcall(function()
-                    playNotification()
-                    local updateAlertDlg = LuaDialog(service or activity)
-                    updateAlertDlg.setTitle("Update Available!")
-                    updateAlertDlg.setMessage("A new version (" .. onlineVersion .. ") is available.\nCurrent version: " .. CURRENT_VERSION .. "\n\nWould you like to update now?")
-                    updateAlertDlg.setButton("Update Now", function()
-                      updateAlertDlg.dismiss()
-                      toast("Downloading update...")
-                      performUpdate(mainCode, onlineVersion)
-                    end)
-                    updateAlertDlg.setButton2("Later", function() updateAlertDlg.dismiss() end)
-                    updateAlertDlg.show()
-                  end)
-                end
-              }))
-            end
-          end)
-        elseif manual then
-          showUpdateErrorDialog("Check Update", "No new update available.")
-        else
-          checkAndShowNewFeatures()
-        end
-      elseif manual then
-        showUpdateErrorDialog("Check Update", "No new update available.")
-      else
-        checkAndShowNewFeatures()
-      end
-    end)
-  end)
-end
-
 -- ===================== Screens =====================
 local showMain, showFolders, showList, showPlayer, showSettings
 
@@ -802,8 +622,9 @@ local function continueLast()
   say("Nothing to continue")
 end
 
+local CONNECT_TEXT = "Tech Smart VI is connected with the blind and visually impaired community. Stay with Tech Smart VI for more accessible tools."
 local ABOUT_TEXT = APP_NAME .. "\n\n" .. DEVELOPER ..
-  "\n\nSalman Khan is a dedicated developer creating clean, accessible audio and video tools."
+  "\n\nSalman Khan is a talented and dedicated developer. He built Smart Media Pro with care so that blind and visually impaired users can enjoy audio and video easily. His hard work and passion for accessibility are truly appreciated."
 
 local function showPage(heading, text)
   local l = vbox()
@@ -824,13 +645,13 @@ showMain = function()
   addTo(l, makeBtn("Continue last played", continueLast))
   addTo(l, makeBtn("Audio", function() showFolders("audio") end))
   addTo(l, makeBtn("Video", function() showFolders("video") end))
-  addTo(l, makeBtn("Settings", function() showSettings() end))
-  addTo(l, makeBtn("About", function() showPage("About", ABOUT_TEXT) end))
-  addTo(l, makeBtn("Exit", function()
-    leavePlayer()
-    stopAll()
-    dlg.dismiss()
+  addTo(l, makeBtn("Scan again", function()
+    cache = {}
+    say(#scan("audio") .. " audio and " .. #scan("video") .. " video files found")
   end))
+  addTo(l, makeBtn("Settings", function() showSettings() end))
+  addTo(l, makeBtn("Connect Tech Smart VI", function() showPage("Connect Tech Smart VI", CONNECT_TEXT) end))
+  addTo(l, makeBtn("About", function() showPage("About", ABOUT_TEXT) end))
   local sv = ScrollView(service)
   sv.addView(l)
   setScreen(sv, false)
@@ -868,7 +689,6 @@ showSettings = function()
     say("Settings saved")
     showMain()
   end))
-  addTo(l, makeBtn("Check Update", function() checkUpdate(true) end))
   addTo(l, makeBtn("Back to Home Screen", function() showMain() end))
   local sv = ScrollView(service)
   sv.addView(l)
@@ -1139,6 +959,7 @@ showPlayer = function(list, idx, kind)
     if m > 0 then P.handler.postDelayed(sleepRun, m * 60000) end
     b.setText(m > 0 and ("Sleep: " .. m .. " min") or "Sleep: Off")
   end)
+  -- a new player screen starts with the sleep timer off
   P.handler.removeCallbacks(sleepRun)
   sleepIdx = 1
 
@@ -1187,9 +1008,250 @@ showMain()
 dlg.setView(root)
 dlg.show()
 
+-- pin the dialog to the bottom of the screen, full width
 pcall(function() dlg.getWindow().setLayout(-1, -2) end)
 pcall(function() dlg.getWindow().setGravity(80) end)
 
+require "import"
+import "com.androlua.Http"
+import "com.androlua.LuaDialog"
+import "android.widget.Toast"
+import "android.os.Handler"
+import "android.os.Looper"
+import "java.lang.Thread"
+import "java.lang.Runnable"
+import "java.lang.System"
+import "java.io.File"
+import "android.content.Context"
+import "android.media.ToneGenerator"
+import "android.media.AudioManager"
+import "android.os.Vibrator"
+import "android.os.Build"
+import "android.os.VibrationEffect"
+
+local CURRENT_VERSION = "3.0"
+local VERSION_URL = "https://raw.githubusercontent.com/sk231983410-beep/swat/main/pakisrab"
+local UPDATE_CODE_URL = "https://raw.githubusercontent.com/sk231983410-beep/swat/main/salman"
+local PLUGIN_PATH = (function()
+    local src = debug.getinfo(1, "S").source
+    return src and src:match("^@?(.*)$") or ""
+end)()
+local updateInProgress = false
+
+local prefs = (service or activity).getSharedPreferences("AutoUpdatePrefs", Context.MODE_PRIVATE)
+
+local function playNotification()
+    pcall(function()
+        local tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100)
+        tone.startTone(ToneGenerator.TONE_PROP_ACK, 100)
+        local vibrator = (service or activity).getSystemService(Context.VIBRATOR_SERVICE)
+        if vibrator then
+            if Build.VERSION.SDK_INT >= 26 then
+                vibrator.vibrate(VibrationEffect.createOneShot(200, VibrationEffect.DEFAULT_AMPLITUDE))
+            else
+                vibrator.vibrate(200)
+            end
+        end
+    end)
+end
+
+local function trim(s)
+    if s == nil then return "" end
+    return tostring(s):gsub("^%s*(.-)%s*$", "%1")
+end
+
+local function showUpdateErrorDialog(title, message)
+    Handler(Looper.getMainLooper()).post(Runnable({
+        run = function()
+            local errorDialog = LuaDialog(service or activity)
+            errorDialog.setTitle(title)
+            errorDialog.setMessage(message)
+            errorDialog.setButton("OK", function()
+                errorDialog.dismiss()
+            end)
+            errorDialog.show()
+        end
+    }))
+end
+
+local function checkAndShowNewFeatures()
+    local lastShown = prefs.getString("lastShownVersion", "")
+    if lastShown ~= CURRENT_VERSION then
+        Handler(Looper.getMainLooper()).post(Runnable{
+            run=function()
+                playNotification()
+                local featuresDialog = LuaDialog(service or activity)
+                featuresDialog.setTitle("New Update Details")
+                featuresDialog.setMessage("Assalam Alaikum friends this is new update and version 1. 0 please update it and.")
+                featuresDialog.setButton("OK", function() 
+                    featuresDialog.dismiss() 
+                end)
+                featuresDialog.show()
+                prefs.edit().putString("lastShownVersion", CURRENT_VERSION).apply()
+            end
+        })
+    end
+end
+
+local function performUpdate(mainCode, onlineVersion)
+    if not mainCode or trim(mainCode) == "" then
+        showUpdateErrorDialog("Update Failed", "Main plugin code is empty.")
+        return
+    end
+    
+    updateInProgress = true
+    
+    local function updateProcess()
+        local currentFileSrc = debug.getinfo(1, "S").source
+        local currentFilePath = currentFileSrc and currentFileSrc:match("^@?(.*)$") or ""
+        
+        if currentFilePath ~= "" and currentFilePath ~= PLUGIN_PATH then
+            pcall(function()
+                os.rename(currentFilePath, PLUGIN_PATH)
+            end)
+        end
+        
+        local success = false
+        local tempPath = PLUGIN_PATH .. ".temp_update"
+        local f = io.open(tempPath, "w")
+        if f then
+            f:write(mainCode)
+            f:close()
+            
+            local fileExists = io.open(PLUGIN_PATH, "r")
+            if fileExists then
+                fileExists:close()
+                local delSuccess = pcall(function()
+                    os.remove(PLUGIN_PATH)
+                end)
+                if delSuccess then
+                    local renameSuccess = pcall(function()
+                        os.rename(tempPath, PLUGIN_PATH)
+                    end)
+                    if renameSuccess then
+                        success = true
+                    end
+                end
+            else
+                local renameSuccess = pcall(function()
+                    os.rename(tempPath, PLUGIN_PATH)
+                end)
+                if renameSuccess then
+                    success = true
+                end
+            end
+            
+            if not success then
+                pcall(function() os.remove(tempPath) end)
+            end
+        end
+        
+        if success then
+            updateInProgress = false
+            Handler(Looper.getMainLooper()).post(Runnable({
+                run = function()
+                    playNotification()
+                    local successDialog = LuaDialog(service or activity)
+                    successDialog.setTitle("Update Successful")
+                    successDialog.setMessage("Successfully updated to the latest version.\n\nClick OK to restart and apply the update.")
+                    successDialog.setButton("OK", function()
+                        successDialog.dismiss()
+                        
+                        Handler(Looper.getMainLooper()).post(Runnable({
+                            run = function()
+                                pcall(function() if _G.mainDialog then _G.mainDialog.dismiss() _G.mainDialog = nil end end)
+                                pcall(function() if _G.mainDlg then _G.mainDlg.dismiss() _G.mainDlg = nil end end)
+                                pcall(function() if _G.allDialogBox then _G.allDialogBox.dismiss() _G.allDialogBox = nil end end)
+                                pcall(function() if _G.alertDialogBox then _G.alertDialogBox.dismiss() _G.alertDialogBox = nil end end)
+                                
+                                pcall(function() if _G.dismissAllDialogs then _G.dismissAllDialogs() end end)
+                                pcall(function() if _G.dismissAll then _G.dismissAll() end end)
+                                pcall(function() if _G.dismiss then _G.dismiss() end end)
+                                pcall(function() if dismissAllDialogs then dismissAllDialogs() end end)
+                                pcall(function() if dismissAll then dismissAll() end end)
+
+                                pcall(function()
+                                    if activity then
+                                        activity.finish()
+                                    end
+                                end)
+                            end
+                        }))
+                        
+                        Handler(Looper.getMainLooper()).postDelayed(Runnable({
+                            run = function()
+                                prefs.edit().putString("lastShownVersion", "").apply()
+                                local pluginFile = io.open(PLUGIN_PATH, "r")
+                                if pluginFile then
+                                    pluginFile:close()
+                                    local func, err = loadfile(PLUGIN_PATH)
+                                    if func then
+                                        pcall(func)
+                                    else
+                                        Toast.makeText(service or activity, "Error reloading plugin: " .. tostring(err), Toast.LENGTH_SHORT).show()
+                                    end
+                                end
+                            end
+                        }), 2000)
+                    end)
+                    successDialog.show()
+                end
+            }))
+            return
+        else
+            updateInProgress = false
+            showUpdateErrorDialog("Update Failed", "Update failed. Please try again.")
+        end
+    end
+    
+    local updateThread = Thread(Runnable{
+        run = updateProcess
+    })
+    updateThread.start()
+end
+
+local function checkUpdate()
+    if updateInProgress then
+        return
+    end
+    
+    local timestamp = tostring(System.currentTimeMillis())
+    Http.get(VERSION_URL .. "?t=" .. timestamp, function(code, response)
+        if code == 200 and response then
+            local onlineVersion = trim(response)
+            if onlineVersion ~= CURRENT_VERSION then
+                Http.get(UPDATE_CODE_URL .. "?t=" .. timestamp, function(code2, mainCode)
+                    if code2 == 200 and mainCode and trim(mainCode) ~= "" then
+                        Handler(Looper.getMainLooper()).post(Runnable({
+                            run = function()
+                                playNotification()
+                                local updateAlertDlg = LuaDialog(service or activity)
+                                updateAlertDlg.setTitle("Update Available!")
+                                updateAlertDlg.setMessage("A new version (" .. onlineVersion .. ") is available.\nCurrent version: " .. CURRENT_VERSION .. "\n\nWould you like to update now?")
+                                updateAlertDlg.setButton("Update Now", function()
+                                    updateAlertDlg.dismiss()
+                                    Toast.makeText(service or activity, "Downloading update...", Toast.LENGTH_SHORT).show()
+                                    performUpdate(mainCode, onlineVersion)
+                                end)
+                                updateAlertDlg.setButton2("Later", function()
+                                    updateAlertDlg.dismiss()
+                                end)
+                                updateAlertDlg.show()
+                            end
+                        }))
+                    end
+                end)
+            else
+                checkAndShowNewFeatures()
+            end
+        else
+            checkAndShowNewFeatures()
+        end
+    end)
+end
+
 Handler(Looper.getMainLooper()).postDelayed(Runnable({
-  run = function() checkUpdate(false) end
+    run = function()
+        checkUpdate()
+    end
 }), 3000)
